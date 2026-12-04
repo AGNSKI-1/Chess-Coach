@@ -1,16 +1,20 @@
 ﻿"""Generate a position-specific lesson from verified engine evidence."""
 import json
+import os
 from threading import Event
 
 import requests
 
-MODEL = "qwen3:4b"
+OLLAMA_MODEL = "qwen3:4b"
+OPENAI_MODEL = "gpt-4o-mini"
 GENERATE_URL = "http://127.0.0.1:11434/api/generate"
+OLLAMA_CHAT_URL = "http://127.0.0.1:11434/api/chat"
+OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
 _cpu_only = Event()
 
 
 class CoachError(Exception):
-    """An actionable local model failure."""
+    """An actionable coaching failure."""
 
 INSTRUCTIONS = """
 You are a practical chess coach. In two short sentences, explain the main
@@ -34,28 +38,51 @@ SCHEMA = {
 }
 
 
-def explain_move(stats, game, move, recent_mistakes):
+def explain_move(stats, game, move, recent_mistakes, *, provider="Ollama", model=OLLAMA_MODEL):
     evidence = {
         "history": stats,
         "selected_game": {field: game[field] for field in ("side", "rating", "format", "rated", "result")},
         "current_move": move,
         "other_player_mistakes": recent_mistakes,
     }
-    # This Qwen tag opens a thinking block by default. Close it in the prompt
-    # so CPU inference goes directly to the short, schema-constrained lesson.
-    prompt = (
-        f"<|im_start|>system\n{INSTRUCTIONS}\nReply as JSON with explanation and practice fields.<|im_end|>\n"
-        f"<|im_start|>user\n{json.dumps(evidence)}<|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n</think>\n\n"
-    )
+    if not model.strip():
+        raise CoachError("Enter a model name in the sidebar.")
+    messages = [
+        {"role": "system", "content": INSTRUCTIONS + "\nReply as JSON with explanation and practice fields."},
+        {"role": "user", "content": json.dumps(evidence)},
+    ]
+    content = openai_lesson(model, messages) if provider == "OpenAI" else ollama_lesson(model, messages)
+    try:
+        lesson = json.loads(content)
+        if isinstance(lesson, dict) and set(lesson) == set(SCHEMA["required"]) and all(
+            isinstance(value, str) and value.strip() for value in lesson.values()
+        ):
+            return lesson
+    except (TypeError, ValueError):
+        pass
+    raise CoachError("The coaching model did not return a usable explanation. Try again.")
+
+
+def ollama_lesson(model, messages):
     payload = {
-        "model": MODEL,
-        "prompt": prompt,
-        "raw": True,
+        "model": model,
         "format": SCHEMA,
         "stream": False,
         "options": {"temperature": 0.2, "num_ctx": 4096, "num_predict": 256},
     }
+    url = OLLAMA_CHAT_URL
+    if model == OLLAMA_MODEL:
+        # Close this tag's default thinking block to keep local lessons short.
+        url = GENERATE_URL
+        payload["raw"] = True
+        payload["prompt"] = (
+            f"<|im_start|>system\n{messages[0]['content']}<|im_end|>\n"
+            f"<|im_start|>user\n{messages[1]['content']}<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n</think>\n\n"
+        )
+    else:
+        payload["messages"] = messages
+        payload["think"] = False
     use_cpu = _cpu_only.is_set()
     if use_cpu:
         payload["options"]["num_gpu"] = 0
@@ -63,14 +90,14 @@ def explain_move(stats, game, move, recent_mistakes):
         with requests.Session() as session:
             # Send coaching evidence directly to the local service.
             session.trust_env = False
-            response = session.post(GENERATE_URL, json=payload, timeout=(3, 180), allow_redirects=False)
+            response = session.post(url, json=payload, timeout=(3, 180), allow_redirects=False)
             if not use_cpu and response.status_code == 500 and "cuda error" in response.text.lower():
                 # Keep the next lesson on CPU so Ollama can reuse the loaded model.
                 _cpu_only.set()
                 cpu_payload = payload | {"options": payload["options"] | {"num_gpu": 0}}
-                response = session.post(GENERATE_URL, json=cpu_payload, timeout=(3, 180), allow_redirects=False)
+                response = session.post(url, json=cpu_payload, timeout=(3, 180), allow_redirects=False)
         if response.status_code == 404:
-            raise CoachError(f"Run `ollama pull {MODEL}` to install the coaching model.")
+            raise CoachError(f"Ollama could not find {model}. Pull the model or select one you already have.")
         if response.status_code != 200:
             raise CoachError(f"Ollama returned HTTP {response.status_code}. Check that the model can run locally.")
     except requests.Timeout as exc:
@@ -78,11 +105,35 @@ def explain_move(stats, game, move, recent_mistakes):
     except requests.RequestException as exc:
         raise CoachError("Could not reach Ollama. Open the Ollama app or run `ollama serve` and try again.") from exc
     try:
-        lesson = json.loads(response.json()["response"])
-        if isinstance(lesson, dict) and set(lesson) == set(SCHEMA["required"]) and all(
-            isinstance(value, str) and value.strip() for value in lesson.values()
-        ):
-            return lesson
-    except (KeyError, TypeError, ValueError):
-        pass
-    raise CoachError("Qwen did not return a usable explanation. Try again.")
+        body = response.json()
+        return body["response"] if url == GENERATE_URL else body["message"]["content"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise CoachError("Ollama did not return a usable explanation. Try again.") from exc
+
+
+def openai_lesson(model, messages):
+    key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if not key:
+        raise CoachError("Set OPENAI_API_KEY in the terminal and restart Streamlit.")
+    try:
+        response = requests.post(
+            OPENAI_CHAT_URL, headers={"Authorization": f"Bearer {key}"}, timeout=(5, 60),
+            allow_redirects=False, json={
+                "model": model,
+                "messages": messages,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "move_lesson", "strict": True, "schema": SCHEMA},
+                },
+            },
+        )
+    except requests.RequestException as exc:
+        raise CoachError("Could not reach OpenAI. Check your connection and try again.") from exc
+    if response.status_code != 200:
+        raise CoachError(
+            f"OpenAI returned HTTP {response.status_code}. Check your API key, model access, and quota."
+        )
+    try:
+        return response.json()["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise CoachError("OpenAI did not return a usable explanation. Try again.") from exc

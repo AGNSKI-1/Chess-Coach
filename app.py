@@ -2,13 +2,23 @@
 import chess.engine
 import streamlit as st
 
-from coach import CoachError, explain_move
+from coach import OLLAMA_MODEL, OPENAI_MODEL, CoachError, explain_move
 from history import HistoryError, day, recent_games, summarize
 from review import board_svg, evaluate
 
 st.set_page_config(page_title="Chess Coach", page_icon="♞", layout="wide")
 st.title("♞ Chess Coach")
 st.markdown("Replay a recent game, compare each move with Stockfish, and ask the coach to explain the difference.")
+
+with st.sidebar:
+    st.header("Coaching settings")
+    provider = st.radio("Provider", ("Ollama", "OpenAI"))
+    if provider == "Ollama":
+        model = st.text_input("Ollama model", value=OLLAMA_MODEL).strip()
+        st.caption("Use an installed local Ollama model.")
+    else:
+        model = st.text_input("OpenAI model", value=OPENAI_MODEL).strip()
+        st.caption("Set OPENAI_API_KEY before launching Streamlit. Coaching requests send game evidence to OpenAI and may incur API charges.")
 
 with st.form("game_history", border=False):
     username = st.text_input("Chess.com username", placeholder="e.g. Hikaru")
@@ -133,8 +143,8 @@ else:
 lines.caption(f"Engine scores (centipawns or mate) · Played {move['played_score']} · Preferred {move['best_score']}")
 
 st.subheader("Coach")
-st.caption("Qwen3 runs locally. It uses this position, the engine lines, and recent results and reviewed mistakes.")
-lesson_key = (game_url, ply)
+st.caption(f"{provider} · {model or 'Choose a model'}")
+lesson_key = (game_url, ply, provider, model)
 if lesson_key not in lessons and st.button("Explain this move"):
     context = [moves[index] for index in critical if index < ply]
     for previous_game in games[selected + 1:]:
@@ -144,8 +154,10 @@ if lesson_key not in lessons and st.button("Explain this move"):
         if len(context) >= 3:
             break
     try:
-        with st.spinner("Qwen3 is comparing the engine lines…"):
-            lessons[lesson_key] = explain_move(stats, game, move, context[:3])
+        with st.spinner("Comparing the engine lines…"):
+            lessons[lesson_key] = explain_move(
+                stats, game, move, context[:3], provider=provider, model=model,
+            )
     except CoachError as error:
         st.warning(str(error))
 

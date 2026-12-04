@@ -147,7 +147,7 @@ class CoachingTests(unittest.TestCase):
 
     def test_missing_model_offline_timeout_and_bad_lesson(self):
         for result, message in (
-            (reply(404), "ollama pull"), (requests.ConnectionError(), "Could not reach"),
+            (reply(404), "could not find"), (requests.ConnectionError(), "Could not reach"),
             (requests.Timeout(), "too long"), (reply(content={"explanation": ""}), "usable explanation"),
         ):
             with self.subTest(message=message):
@@ -155,11 +155,37 @@ class CoachingTests(unittest.TestCase):
                 with self.assertRaisesRegex(CoachError, message):
                     explain_move({}, GAME, {}, [])
 
+    def test_custom_ollama_model_uses_its_chat_template(self):
+        self.client.post.return_value.json.return_value = {
+            "message": {"content": json.dumps(LESSON)}
+        }
+        self.client.post.return_value.status_code = 200
+        self.assertEqual(explain_move({}, GAME, {}, [], model="gemma3:4b"), LESSON)
+        args, kwargs = self.client.post.call_args
+        self.assertEqual(args, ("http://127.0.0.1:11434/api/chat",))
+        self.assertEqual(kwargs["json"]["model"], "gemma3:4b")
+        self.assertNotIn("raw", kwargs["json"])
+
+    def test_openai_requires_key_and_uses_hosted_endpoint_only_when_selected(self):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": ""}), patch("coach.requests.post") as post:
+            with self.assertRaisesRegex(CoachError, "OPENAI_API_KEY"):
+                explain_move({}, GAME, {}, [], provider="OpenAI", model="gpt-4o-mini")
+            post.assert_not_called()
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-only"}), patch("coach.requests.post") as post:
+            post.return_value.status_code = 200
+            post.return_value.json.return_value = {"choices": [{"message": {"content": json.dumps(LESSON)}}]}
+            self.assertEqual(explain_move({}, GAME, {}, [], provider="OpenAI", model="gpt-4o-mini"), LESSON)
+            args, kwargs = post.call_args
+            self.assertEqual(args, ("https://api.openai.com/v1/chat/completions",))
+            self.assertEqual(kwargs["headers"]["Authorization"], "Bearer test-only")
+            self.assertTrue(kwargs["json"]["response_format"]["json_schema"]["strict"])
+            self.client.post.assert_not_called()
+
 
 class AppTests(unittest.TestCase):
     def test_missing_pgn_keeps_history_available(self):
         app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py")).run()
-        app.text_input[0].set_value("player")
+        next(field for field in app.text_input if field.label == "Chess.com username").set_value("player")
         with patch("history.recent_games", return_value=[GAME | {"pgn": None}]):
             app.button[0].click().run()
         self.assertFalse(app.exception)
@@ -190,7 +216,7 @@ class AppTests(unittest.TestCase):
             button(label).click().run()
             self.assertFalse(app.exception)
 
-        app.text_input[0].set_value("player")
+        next(field for field in app.text_input if field.label == "Chess.com username").set_value("player")
         with patch("history.recent_games", return_value=[GAME, older]):
             click("Load games")
         self.assertEqual(app.metric[0].value, "2")
@@ -208,6 +234,10 @@ class AppTests(unittest.TestCase):
             click("Previous")
             self.assertFalse(app.text)
             app.selectbox[1].set_value(1).run()
+            self.assertEqual(app.text[0].value, LESSON["explanation"])
+            app.sidebar.radio[0].set_value("OpenAI").run()
+            self.assertFalse(app.text)
+            app.sidebar.radio[0].set_value("Ollama").run()
             self.assertEqual(app.text[0].value, LESSON["explanation"])
             self.assertEqual(engine.call_count, 2)
 
