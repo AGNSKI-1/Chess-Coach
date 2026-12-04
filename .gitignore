@@ -1,0 +1,7 @@
+.venv/
+.deps/
+.deps-stockfish.zip
+.stockfish/
+__pycache__/
+.env
+.streamlit/secrets.toml
